@@ -172,7 +172,7 @@ The main loop:
 - `caffeinate -s` keeps Mac awake in loop mode
 - Telegram polling runs on a separate daemon thread
 - Tasks are loaded fresh each cycle — edit YAML, no restart needed
-- The agent process runs with restricted tools: `--allowedTools "Read Edit Write Glob Grep"`. No shell access, no git, no network.
+- The agent process runs with restricted tools: `--allowedTools "Read Edit Write Glob Grep"` and `--add-dir` for both the vault and assistant directories. No shell access, no git, no network — file operations scoped to those paths only.
 
 ### Task YAML format
 
@@ -180,7 +180,7 @@ The main loop:
 name: journal-enrich
 description: Extract people, health, milestones from journal entries
 enabled: true
-run_frequency: unlimited | daily   # "daily" = once per calendar day
+run_frequency: unlimited | daily | hourly   # how often the task may run
 
 schedule:
   rules:
@@ -255,7 +255,7 @@ If Haiku times out, fall back to raw text chunking. If individual MemPalace sear
 
 Reads `00-inbox/`, classifies each note, adds frontmatter, files to the correct folder. Splits multi-topic notes. Creates person stubs for anyone mentioned. The prompt includes the full filing taxonomy so Claude knows where everything goes.
 
-Post-hook: after the task runs, Python moves aged inbox files (>120s old) to `03-knowledge/ideas/` as a safety net for anything the agent didn't process.
+The daemon pre-filters inbox files younger than 120 seconds (files still being written) before passing them to the agent. Only aged files appear in the task's `${INBOX_FILES}` variable.
 
 ### Daily briefing
 
@@ -303,6 +303,12 @@ For each project in `05-side-projects/`: reads the vault note, checks git log fo
 **Schedule:** Sundays + 1st of month.
 
 Scans the vault index for: orphan notes (no backlinks), implicit references (title mentions without wikilinks), popular tags without topic pages. Adds links conservatively, logs uncertain suggestions to `_system/link-suggestions.md`.
+
+### Doc-drift (documentation maintenance)
+
+**Schedule:** Sundays + 1st of month.
+
+Compares design docs against the actual codebase and vault structure. Checks for folder mismatches, missing tasks in the catalogue, stale architecture claims, and divergence between internal and distribution docs. Writes findings to a drift report file — does not modify any docs itself.
 
 ---
 
@@ -363,6 +369,8 @@ A Telegram bot provides mobile access. Polling runs on a daemon thread every 60 
 | `/actions` | List open `- [ ]` items from vault index |
 | `/briefing` | Send today's briefing content |
 | `/news` | List recent unread feed items |
+| `/people` | Show people with upcoming birthdays or overdue contact cadence |
+| `/health` | Show recent health log entries |
 | `/help` | Show available commands |
 
 ### Note capture
@@ -439,3 +447,141 @@ aws s3 sync ~/.vault-git s3://your-bucket/vault-git/ --sse
 - Restricted tool access. Agent tasks get `Read Edit Write Glob Grep` only. No shell, no git, no network. The blast radius of a bad task is limited to file edits, which are version-controlled.
 - Separate git-dir for iCloud vaults. Avoids the well-known `.git` + cloud sync corruption issue.
 - Non-deterministic enrichment. Multiple passes with different LLM temperatures/contexts catch different connections. Design for this rather than fighting it.
+
+---
+
+## Bootstrap Guide
+
+Step-by-step setup for building your own instance of this system.
+
+### 1. Install Obsidian
+
+Download from [obsidian.md](https://obsidian.md). Create a new vault (or point to an existing one). If you want mobile access, place the vault inside iCloud Drive:
+
+```
+~/Library/Mobile Documents/iCloud~md~obsidian/Documents/my-vault/
+```
+
+Symlink for convenience: `ln -s ~/Library/Mobile\ Documents/iCloud~md~obsidian/Documents/my-vault ~/Documents/my-vault`
+
+### 2. Create vault folder structure
+
+```bash
+cd ~/Documents/my-vault
+mkdir -p 00-inbox 01-daily 02-work/{employer}/meetings 02-work/{employer}/projects 02-work/_archive 02-work/technologies
+mkdir -p 03-knowledge/{articles,books,media,topics,ideas} 04-personal/{family,finance,health,hobbies}
+mkdir -p 05-side-projects 06-career/{jobs,applications} 07-feeds 08-stories 09-people
+mkdir -p _templates _system
+```
+
+Replace `{employer}` with your current employer's folder name (lowercase-hyphenated).
+
+### 3. Set up Python environment
+
+```bash
+cd ~/Development/assistant   # or wherever you clone/create the project
+uv venv
+source .venv/bin/activate
+uv pip install pyyaml python-telegram-bot
+```
+
+### 4. Install MemPalace
+
+```bash
+uv tool install mempalace
+mempalace init
+mempalace mine ~/Documents/my-vault --wing my-vault
+```
+
+Register as a Claude Code MCP server:
+
+```bash
+claude mcp add mempalace -- python -m mempalace.mcp_server
+```
+
+Configure rooms in `mempalace.yaml` at your vault root (see the MemPalace section above for the format).
+
+### 5. Set up vault git backup
+
+```bash
+git init --separate-git-dir ~/.vault-git ~/Documents/my-vault
+echo ".git" >> ~/Documents/my-vault/.gitignore
+cd ~/Documents/my-vault && GIT_DIR=~/.vault-git GIT_WORK_TREE=. git add -A && GIT_DIR=~/.vault-git GIT_WORK_TREE=. git commit -m "initial vault"
+```
+
+Add an alias for convenience:
+
+```bash
+echo "alias vgit='GIT_DIR=~/.vault-git GIT_WORK_TREE=~/Documents/my-vault git'" >> ~/.zshrc
+```
+
+### 6. Environment variables
+
+Set these in your shell profile or a `.env` file loaded by the daemon:
+
+| Variable | Purpose |
+|----------|---------|
+| `VAULT_DIR` | Absolute path to your vault |
+| `ASSISTANT_DIR` | Absolute path to the assistant project |
+| `VAULT_GIT_DIR` | Path to the separate git-dir (e.g. `~/.vault-git`) |
+| `MEMPALACE_BIN` | Path to the `mempalace` binary (or leave unset if on `$PATH`) |
+| `TELEGRAM_BOT_TOKEN` | Bot API token (optional — see step 7) |
+| `TELEGRAM_CHAT_ID` | Your authorised chat ID (optional — see step 7) |
+
+### 7. Telegram bot (optional)
+
+1. Message [@BotFather](https://t.me/BotFather) on Telegram
+2. `/newbot` — follow the prompts, save the token
+3. Message your new bot, then use the Telegram API to find your chat ID: `curl https://api.telegram.org/bot<TOKEN>/getUpdates`
+4. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in your environment
+
+### 8. Create seed files
+
+- **`_system/feeds.txt`** — one RSS/Atom URL per line. These are read by the news task.
+- **`_system/assistant-profile.md`** — the horizons task reads this to learn your interests over time. Start with a few bullet points under `## Recurring Interests` and `## Feed Engagement`. The system updates this dynamically based on what you read and engage with.
+
+### 9. Customise task YAML files
+
+Copy the task YAML files and edit the prompts to match your life. See the Personalisation section below for what to change.
+
+### 10. Run the daemon
+
+```bash
+.venv/bin/python -m assistant --loop 60    # Telegram every 60s, tasks every 60 minutes
+.venv/bin/python -m assistant --task inbox  # test a single task
+.venv/bin/python -m assistant --dry-run     # preview prompts without calling Claude
+```
+
+---
+
+## Personalisation
+
+The task YAML prompts contain personal details that make the system useful. When adapting this for yourself, the receiving agent should ask the user these questions before customising the tasks:
+
+### Questions to ask
+
+1. **Identity:** What's your name? Where do you live?
+2. **Family:** Who are your family members? (Names, relationships — e.g. partner, children, parents.) These get referenced in journal enrichment, briefings, and inbox triage.
+3. **Work:** What do you do? Employer name? What should the work folder be called? (e.g. `02-work/acme/`)
+4. **Hobbies:** What are your hobbies and interests? (These determine filing rules in inbox triage and enrichment targets in journal-enrich.)
+5. **Side projects:** Do you have side projects? Names and git repo paths? (Used by the pulse task.)
+6. **News interests:** What professional topics should the news task track? (e.g. AI, geospatial, cloud, specific frameworks.)
+7. **Horizons interests:** What broader interests should seed the horizons task? (e.g. philosophy, stoicism, geopolitics, books, architecture.) These are a starting point — the system adjusts dynamically via `_system/assistant-profile.md` based on engagement.
+8. **Telegram:** Do you want Telegram integration? (If yes, guide through BotFather setup above.)
+
+### What to change in each task
+
+| Task | What's personalised |
+|------|-------------------|
+| **inbox** | Filing paths (employer folder), family member names in enrichment rules, hobby list for routing |
+| **briefing** | Family member filenames for daily context, activity examples |
+| **journal-enrich** | Family member names for extraction, employer/project folder paths, hobby categories |
+| **news** | Interest filters (topics, technologies, frameworks) |
+| **horizons** | All interest categories and seed topics, location for cultural events, family member names for activity suggestions |
+| **pulse** | Side project names and repo paths |
+| **links** | Generally generic — no personalisation needed |
+| **doc-drift** | Generally generic — no personalisation needed |
+
+### The assistant-profile feedback loop
+
+The horizons task reads `_system/assistant-profile.md` before each run. It checks which feed items you've marked as read and adjusts its selections accordingly. Over time, the system learns your preferences without you configuring anything — you just read what interests you and ignore what doesn't. Seed it with initial interests, then let it evolve.
